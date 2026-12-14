@@ -1,0 +1,110 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write   # needed for AWS OIDC login (no long-lived AWS keys)
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  test:
+    name: Build & check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Backend deps + syntax check
+        run: |
+          pip install -r backend/requirements.txt
+          python -m py_compile backend/main.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Frontend build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Docker images build
+        run: |
+          docker build -t reveal-backend ./backend
+          docker build -t reveal-frontend ./frontend
+
+  deploy:
+    name: Deploy to EC2
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production          # add "required reviewers" in GitHub for a manual approval step
+    concurrency:
+      group: deploy-production       # never run two deploys at once
+      cancel-in-progress: false
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy through SSM (no SSH, no open port 22)
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          SHA: ${{ github.sha }}
+        run: |
+          cat > params.json <<JSON
+          {"commands": [
+            "set -e",
+            "cd /opt/app",
+            "git fetch origin main",
+            "git reset --hard ${SHA}",
+            "docker compose -f docker-compose.prod.yml up -d --build",
+            "docker image prune -f"
+          ]}
+          JSON
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "deploy ${SHA}" \
+            --timeout-seconds 900 \
+            --parameters file://params.json \
+            --query "Command.CommandId" --output text)
+          echo "SSM command: $CMD_ID"
+
+          # poll up to ~15 minutes (docker builds can be slow on small instances)
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" \
+              --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null || echo Pending)
+            echo "[$i] $STATUS"
+            case "$STATUS" in
+              Success) break ;;
+              Failed|Cancelled|TimedOut) break ;;
+            esac
+            sleep 10
+          done
+
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query "StandardOutputContent" --output text || true
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query "StandardErrorContent" --output text || true
+          [ "$STATUS" = "Success" ] || { echo "Deploy failed: $STATUS"; exit 1; }
+
+      - name: Health check
+        env:
+          DOMAIN: ${{ vars.APP_DOMAIN }}
+        run: |
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "https://${DOMAIN}/api/health"

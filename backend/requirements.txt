@@ -1,0 +1,6 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+psycopg[binary,pool]==3.2.3
+razorpay==1.4.2
+slowapi==0.1.9
+setuptools<81
