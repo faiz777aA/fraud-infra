@@ -1,0 +1,25 @@
+# Production on one EC2 box: Caddy (auto HTTPS) -> frontend/nginx -> backend -> RDS Postgres
+services:
+  backend:
+    build: ./backend
+    restart: always
+    env_file: .env          # must contain DATABASE_URL pointing at RDS
+
+  frontend:
+    build: ./frontend
+    restart: always
+    depends_on: [backend]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [frontend]
+
+volumes:
+  caddy_data:
